@@ -1,0 +1,222 @@
+//@version=6
+strategy(
+     title            = "XAUUSD TrendPro v2 (POA Bot)",
+     shorttitle       = "XAU_v2",
+     overlay          = true,
+     pyramiding       = 0,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value= 100,
+     initial_capital  = 1000,
+     currency         = currency.USD,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.04,          // 바이낸스 테이커 0.04%
+     slippage         = 3,             // 3 tick 슬리피지 가정
+     process_orders_on_close = true    // 봉 마감 기준 (라이브 알람과 일치)
+     )
+
+// ─────────────────────────────────────────────
+// 1. 입력 파라미터
+// ─────────────────────────────────────────────
+grp_tf    = "시간프레임"
+grp_sig   = "신호"
+grp_risk  = "리스크"
+grp_exit  = "청산"
+grp_sess  = "세션"
+grp_dry   = "운영"
+
+// 시간프레임
+tf_d1     = input.timeframe("D",  "Daily TF (추세)",    group=grp_tf)
+tf_h4     = input.timeframe("240","H4 TF (진입 타이밍)",group=grp_tf)
+
+// 신호 파라미터
+ema_fast  = input.int(13,  "EMA Fast (H4)",  minval=5,  group=grp_sig)
+ema_slow  = input.int(34,  "EMA Slow (H4)",  minval=10, group=grp_sig)
+d1_fast   = input.int(21,  "EMA Fast (D1)",  minval=5,  group=grp_sig)
+d1_slow   = input.int(55,  "EMA Slow (D1)",  minval=20, group=grp_sig)
+adx_len   = input.int(14,  "ADX 길이",       minval=7,  group=grp_sig)
+adx_min   = input.int(20,  "ADX 최소값",     minval=10, group=grp_sig)
+rsi_len   = input.int(14,  "RSI 길이",       minval=7,  group=grp_sig)
+rsi_ob    = input.int(70,  "RSI 과매수",     minval=60, group=grp_sig)
+rsi_os    = input.int(30,  "RSI 과매도",     minval=20, group=grp_sig)
+
+// 리스크
+atr_len   = input.int(14,   "ATR 길이",       minval=7,  group=grp_risk)
+atr_sl    = input.float(1.8,"SL 배수(ATR)",   minval=0.5,step=0.1, group=grp_risk)
+risk_pct  = input.float(1.0,"트레이드당 리스크(%)", minval=0.1, maxval=2.0, step=0.1, group=grp_risk)
+
+// 청산 — [BUG FIX] TP1/TP2/Trail 비율을 명시적으로 분리
+tp1_mult  = input.float(1.5,"TP1 ATR 배수 (1차 익절)", minval=0.5, step=0.1, group=grp_exit)
+tp2_mult  = input.float(3.0,"TP2 ATR 배수 (2차 익절)", minval=1.0, step=0.1, group=grp_exit)
+trail_mult= input.float(1.0,"트레일링 ATR 배수",        minval=0.5, step=0.1, group=grp_exit)
+tp1_pct   = input.int(50,   "TP1 청산 비율(%)",         minval=10, maxval=80, group=grp_exit)
+tp2_pct   = input.int(30,   "TP2 청산 비율(%)",         minval=10, maxval=70, group=grp_exit)
+// 나머지 (100 - tp1_pct - tp2_pct)%는 트레일링 — 계산으로 처리
+
+// 세션 필터 (UTC 기준)
+use_sess  = input.bool(true, "세션 필터 사용", group=grp_sess)
+sess_str  = input.session("0700-2100", "거래 허용 세션(UTC)", group=grp_sess)
+
+// 운영 모드
+dry_run   = input.bool(false, "DRY RUN (페이퍼 모드)", group=grp_dry)
+show_sig  = input.bool(true,  "신호 표시",              group=grp_dry)
+
+// ─────────────────────────────────────────────
+// 2. 멀티 타임프레임 데이터
+// ─────────────────────────────────────────────
+// D1 추세
+d1_ema_f  = request.security(syminfo.tickerid, tf_d1, ta.ema(close, d1_fast), lookahead=barmerge.lookahead_off)
+d1_ema_s  = request.security(syminfo.tickerid, tf_d1, ta.ema(close, d1_slow), lookahead=barmerge.lookahead_off)
+
+// H4 진입 타이밍
+h4_close  = request.security(syminfo.tickerid, tf_h4, close,                  lookahead=barmerge.lookahead_off)
+h4_ema_f  = request.security(syminfo.tickerid, tf_h4, ta.ema(close, ema_fast), lookahead=barmerge.lookahead_off)
+h4_ema_s  = request.security(syminfo.tickerid, tf_h4, ta.ema(close, ema_slow), lookahead=barmerge.lookahead_off)
+h4_rsi    = request.security(syminfo.tickerid, tf_h4, ta.rsi(close, rsi_len),  lookahead=barmerge.lookahead_off)
+
+// ADX (현재 TF)
+[diPlus, diMinus, adxVal] = ta.dmi(adx_len, adx_len)
+
+// ATR (현재 TF)
+atrVal    = ta.atr(atr_len)
+
+// ─────────────────────────────────────────────
+// 3. 신호 조건
+// ─────────────────────────────────────────────
+// D1 추세 방향
+bull_trend = d1_ema_f > d1_ema_s
+bear_trend = d1_ema_f < d1_ema_s
+
+// H4 진입 조건
+h4_bull_entry = h4_ema_f > h4_ema_s and h4_rsi < rsi_ob
+h4_bear_entry = h4_ema_f < h4_ema_s and h4_rsi > rsi_os
+
+// ADX 필터 (추세 강도)
+adx_ok    = adxVal > adx_min
+
+// 세션 필터
+in_session = not use_sess or not na(time(timeframe.period, sess_str, "UTC"))
+
+// 최종 신호
+long_sig  = bull_trend and h4_bull_entry and adx_ok and in_session and not dry_run
+short_sig = bear_trend and h4_bear_entry and adx_ok and in_session and not dry_run
+
+// 크로스 기반 — 과도한 재진입 방지
+long_entry  = long_sig  and ta.crossover(h4_ema_f,  h4_ema_s)
+short_entry = short_sig and ta.crossunder(h4_ema_f, h4_ema_s)
+
+// ─────────────────────────────────────────────
+// 4. 포지션 사이징 (ATR 기반 고정 리스크)
+// ─────────────────────────────────────────────
+sl_dist   = atrVal * atr_sl
+risk_amt  = strategy.equity * (risk_pct / 100)
+qty_calc  = risk_amt / sl_dist   // 단위: 기본 심볼 단위
+
+// ─────────────────────────────────────────────
+// 5. 진입
+// ─────────────────────────────────────────────
+if long_entry and strategy.position_size == 0
+    strategy.entry("L", strategy.long, qty=qty_calc, comment="LONG")
+
+if short_entry and strategy.position_size == 0
+    strategy.entry("S", strategy.short, qty=qty_calc, comment="SHORT")
+
+// ─────────────────────────────────────────────
+// 6. 청산 — [BUG FIX] TP1 / TP2 / Trail 3단계 분리
+//    핵심: exit ID를 분리하고 qty_percent를 명시적으로 지정
+//    TP1: tp1_pct% 청산
+//    TP2: tp2_pct% 청산  (전체의 tp2_pct%, 내부적으로 잔여 기준이므로 조정)
+//    Trail: 나머지 전량 트레일링
+// ─────────────────────────────────────────────
+
+// 롱 청산
+if strategy.position_size > 0
+    sl_price_l  = strategy.position_avg_price - sl_dist
+    tp1_price_l = strategy.position_avg_price + atrVal * tp1_mult
+    tp2_price_l = strategy.position_avg_price + atrVal * tp2_mult
+
+    // TP1: 1차 부분 익절 (tp1_pct%)
+    strategy.exit(
+         id         = "L_TP1",
+         from_entry = "L",
+         qty_percent= tp1_pct,
+         limit      = tp1_price_l,
+         stop       = sl_price_l,
+         comment    = "L_TP1"
+         )
+
+    // TP2: 2차 부분 익절 (tp2_pct%) — [BUG FIX] TP2 추가 (이전 버전 누락)
+    strategy.exit(
+         id         = "L_TP2",
+         from_entry = "L",
+         qty_percent= tp2_pct,
+         limit      = tp2_price_l,
+         comment    = "L_TP2"
+         )
+
+    // Trail: 나머지 전량 트레일링 — [BUG FIX] qty_percent 명시 제거 (잔여 전량)
+    strategy.exit(
+         id           = "L_Trail",
+         from_entry   = "L",
+         trail_price  = tp2_price_l,          // TP2 도달 후 트레일 시작
+         trail_offset = atrVal * trail_mult / syminfo.mintick,
+         comment      = "L_Trail"
+         )
+
+// 숏 청산
+if strategy.position_size < 0
+    sl_price_s  = strategy.position_avg_price + sl_dist
+    tp1_price_s = strategy.position_avg_price - atrVal * tp1_mult
+    tp2_price_s = strategy.position_avg_price - atrVal * tp2_mult
+
+    strategy.exit(
+         id         = "S_TP1",
+         from_entry = "S",
+         qty_percent= tp1_pct,
+         limit      = tp1_price_s,
+         stop       = sl_price_s,
+         comment    = "S_TP1"
+         )
+
+    strategy.exit(
+         id         = "S_TP2",
+         from_entry = "S",
+         qty_percent= tp2_pct,
+         limit      = tp2_price_s,
+         comment    = "S_TP2"
+         )
+
+    strategy.exit(
+         id           = "S_Trail",
+         from_entry   = "S",
+         trail_price  = tp2_price_s,
+         trail_offset = atrVal * trail_mult / syminfo.mintick,
+         comment      = "S_Trail"
+         )
+
+// ─────────────────────────────────────────────
+// 7. 시각화
+// ─────────────────────────────────────────────
+plot(d1_ema_f, "D1 EMA Fast", color=color.new(color.orange, 0), linewidth=2)
+plot(d1_ema_s, "D1 EMA Slow", color=color.new(color.red,    0), linewidth=2)
+plot(h4_ema_f, "H4 EMA Fast", color=color.new(color.aqua,   0), linewidth=1)
+plot(h4_ema_s, "H4 EMA Slow", color=color.new(color.blue,   0), linewidth=1)
+
+bgcolor(bull_trend ? color.new(color.green, 92) : bear_trend ? color.new(color.red, 92) : na, title="추세 배경")
+
+plotshape(show_sig and long_entry,  style=shape.triangleup,   location=location.belowbar, color=color.green, size=size.small, title="롱 진입")
+plotshape(show_sig and short_entry, style=shape.triangledown, location=location.abovebar, color=color.red,   size=size.small, title="숏 진입")
+
+// ─────────────────────────────────────────────
+// 8. POA Bot 알람 (바이낸스 XAUUSDT 무기한)
+// [주의] password 값은 POA Bot 설치 시 설정한 값으로 교체
+// ─────────────────────────────────────────────
+poa_base     = '{"exchange":"BINANCE","base":"XAU","quote":"USDT","type":"future"'
+poa_password = ',"password":"YOUR_POABOT_PASSWORD"'
+
+if long_entry
+    alert(poa_base + ',"side":"buy","amount":0.01,"leverage":2' + poa_password + '}',
+          alert.freq_once_per_bar_close)
+
+if short_entry
+    alert(poa_base + ',"side":"sell","amount":0.01,"leverage":2' + poa_password + '}',
+          alert.freq_once_per_bar_close)
