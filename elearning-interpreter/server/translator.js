@@ -1,12 +1,34 @@
 const axios = require('axios');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 const TRANSLATOR = process.env.TRANSLATOR || 'deepl';
+
+// Gemini client (lazy init)
+let geminiClient = null;
+let geminiModel = null;
+
+function getGeminiModel() {
+  if (!geminiModel) {
+    if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set');
+    geminiClient = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    geminiModel = geminiClient.getGenerativeModel({
+      model: process.env.GEMINI_MODEL || 'gemini-1.5-flash',
+      systemInstruction:
+        'You are a professional simultaneous interpreter specializing in IT and enterprise software (ServiceNow, ITSM, ITIL). ' +
+        'Translate the given English text into natural Korean. ' +
+        'Keep IT terms like Incident, Change Request, CMDB, SLA, CI, Assignment Group in English or use the standard Korean IT term. ' +
+        'Output ONLY the Korean translation — no explanations, no extra text.',
+    });
+  }
+  return geminiModel;
+}
 
 async function translateToKorean(text) {
   if (!text || text.trim() === '') return '';
 
-  if (TRANSLATOR === 'deepl') return translateDeepL(text);
+  if (TRANSLATOR === 'deepl')  return translateDeepL(text);
   if (TRANSLATOR === 'google') return translateGoogle(text);
+  if (TRANSLATOR === 'gemini') return translateGemini(text);
 
   throw new Error(`Unknown translator: ${TRANSLATOR}`);
 }
@@ -44,6 +66,12 @@ async function translateGoogle(text) {
   );
 
   return res.data.data.translations[0].translatedText;
+}
+
+async function translateGemini(text) {
+  const model = getGeminiModel();
+  const result = await model.generateContent(text);
+  return result.response.text().trim();
 }
 
 module.exports = { translateToKorean };
