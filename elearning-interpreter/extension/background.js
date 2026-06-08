@@ -1,6 +1,7 @@
 // Service Worker: tab audio capture & WebSocket relay to backend
 
-const SERVER_WS_URL = 'ws://localhost:3000';
+const SERVER_WS_URL  = 'ws://localhost:3000';
+const SERVER_HTTP_URL = 'http://localhost:3000';
 
 let captureState = {
   tabId: null,
@@ -10,6 +11,8 @@ let captureState = {
   processor: null,
   gainNode: null,
   isActive: false,
+  sessionId: null,
+  courseTitle: '',
 };
 
 // --- Auth ---
@@ -43,7 +46,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'GET_STATUS') {
-    sendResponse({ isActive: captureState.isActive });
+    sendResponse({ isActive: captureState.isActive, sessionId: captureState.sessionId });
+    return true;
+  }
+  if (msg.type === 'REQUEST_SUMMARY') {
+    requestSummary(msg.courseTitle).then(sendResponse).catch((e) => sendResponse({ error: e.message }));
     return true;
   }
   if (msg.type === 'LOGIN') {
@@ -100,12 +107,17 @@ async function startInterpretation(tabId, config) {
   });
 
   // Send config
-  ws.send(JSON.stringify({ type: 'config', targetLang: 'ko', volume: config?.volume ?? 0.1 }));
+  const courseTitle = config?.courseTitle || document?.title || '';
+  ws.send(JSON.stringify({ type: 'config', targetLang: 'ko', volume: config?.volume ?? 0.1, courseTitle }));
 
-  // Receive transcription/translation from server → forward to content script
+  // Receive messages from server → forward to content script
   ws.onmessage = (event) => {
     const data = JSON.parse(event.data);
-    chrome.tabs.sendMessage(tabId, { type: 'TRANSLATION_RESULT', ...data });
+    if (data.type === 'session') {
+      captureState.sessionId = data.sessionId;
+    } else {
+      chrome.tabs.sendMessage(tabId, { type: 'TRANSLATION_RESULT', ...data });
+    }
   };
 
   ws.onclose = () => {
@@ -134,7 +146,7 @@ async function startInterpretation(tabId, config) {
     ws.send(int16.buffer);
   };
 
-  captureState = { tabId, stream, ws, audioContext, processor, gainNode, isActive: true };
+  captureState = { tabId, stream, ws, audioContext, processor, gainNode, isActive: true, sessionId: null, courseTitle };
 
   // Notify content script
   chrome.tabs.sendMessage(tabId, { type: 'INTERPRET_STARTED' });
@@ -149,9 +161,29 @@ function stopInterpretation() {
   stream?.getTracks().forEach((t) => t.stop());
   if (ws?.readyState === WebSocket.OPEN) ws.close();
 
-  captureState = { tabId: null, stream: null, ws: null, audioContext: null, processor: null, gainNode: null, isActive: false };
+  captureState = { tabId: null, stream: null, ws: null, audioContext: null, processor: null, gainNode: null, isActive: false, sessionId: null, courseTitle: '' };
 
   if (tabId) chrome.tabs.sendMessage(tabId, { type: 'INTERPRET_STOPPED' });
+}
+
+async function requestSummary(courseTitle) {
+  const sessionId = captureState.sessionId;
+  if (!sessionId) throw new Error('활성 세션이 없습니다. 통역을 먼저 시작하세요.');
+
+  const title = courseTitle || captureState.courseTitle || '이러닝 강의';
+  const res = await fetch(`${SERVER_HTTP_URL}/summarize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, courseTitle: title }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    throw new Error(err.error || '요약 실패');
+  }
+
+  const { summary } = await res.json();
+  return { summary, courseTitle: title };
 }
 
 function convertFloat32ToInt16(float32Array) {

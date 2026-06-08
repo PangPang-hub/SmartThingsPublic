@@ -4,7 +4,7 @@ const http = require('http');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const { createClient, LiveTranscriptionEvents } = require('@deepgram/sdk');
-const { translateToKorean } = require('./translator');
+const { translateToKorean, summarizeLecture } = require('./translator');
 
 const app = express();
 const server = http.createServer(app);
@@ -15,15 +15,48 @@ const ALLOWED_EMAILS = process.env.ALLOWED_EMAILS
   ? process.env.ALLOWED_EMAILS.split(',').map((e) => e.trim().toLowerCase())
   : [];
 
-app.use(express.json());
+// In-memory transcript store: sessionId → { transcripts[], courseTitle, userEmail }
+const sessions = new Map();
 
-// Health check
+app.use(express.json());
+app.use((_req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  next();
+});
+
 app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// Return stored transcripts for a session
+app.get('/transcripts/:sessionId', (req, res) => {
+  const session = sessions.get(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: 'Session not found' });
+  res.json({ transcripts: session.transcripts, courseTitle: session.courseTitle });
+});
+
+// Summarize lecture and return markdown
+app.post('/summarize', async (req, res) => {
+  const { sessionId, transcripts, courseTitle } = req.body;
+
+  const source = transcripts ||
+    (sessionId && sessions.get(sessionId)?.transcripts) || [];
+
+  if (!source.length) return res.status(400).json({ error: 'No transcripts provided' });
+
+  try {
+    const summary = await summarizeLecture(source, courseTitle);
+    res.json({ summary, courseTitle });
+  } catch (err) {
+    console.error('[summarize error]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // --- WebSocket handler ---
 wss.on('connection', (clientWs, req) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const userEmail = decodeURIComponent(url.searchParams.get('user') || '');
+  const sessionId = url.searchParams.get('session') || Date.now().toString();
 
   if (ALLOWED_EMAILS.length > 0 && !ALLOWED_EMAILS.includes(userEmail.toLowerCase())) {
     clientWs.close(4003, 'Unauthorized user');
@@ -31,40 +64,43 @@ wss.on('connection', (clientWs, req) => {
     return;
   }
 
-  console.log(`[connect] ${userEmail || 'anonymous'}`);
+  console.log(`[connect] ${userEmail || 'anonymous'} session=${sessionId}`);
+
+  sessions.set(sessionId, { transcripts: [], courseTitle: '', userEmail });
+
+  // Notify extension of its sessionId so it can request summary later
+  clientWs.send(JSON.stringify({ type: 'session', sessionId }));
 
   let deepgramLive = null;
-  let targetLang = 'ko';
   let configured = false;
 
   clientWs.on('message', async (data) => {
-    // First message is JSON config
     if (!configured) {
       try {
         const config = JSON.parse(data.toString());
         if (config.type === 'config') {
-          targetLang = config.targetLang || 'ko';
           configured = true;
-          deepgramLive = createDeepgramSession(clientWs, userEmail);
-          console.log(`[config] ${userEmail} — lang: ${targetLang}`);
+          if (config.courseTitle) sessions.get(sessionId).courseTitle = config.courseTitle;
+          deepgramLive = createDeepgramSession(clientWs, sessionId, userEmail);
+          console.log(`[config] ${userEmail} session=${sessionId}`);
           return;
         }
       } catch {
-        // Not JSON → treat as audio (start with defaults)
         configured = true;
-        deepgramLive = createDeepgramSession(clientWs, userEmail);
+        deepgramLive = createDeepgramSession(clientWs, sessionId, userEmail);
       }
     }
 
-    // Binary audio data → forward to Deepgram
     if (deepgramLive && Buffer.isBuffer(data)) {
       deepgramLive.send(data);
     }
   });
 
   clientWs.on('close', () => {
-    console.log(`[disconnect] ${userEmail}`);
+    console.log(`[disconnect] ${userEmail} session=${sessionId}`);
     deepgramLive?.finish();
+    // Keep session for 1 hour for summary retrieval
+    setTimeout(() => sessions.delete(sessionId), 60 * 60 * 1000);
   });
 
   clientWs.on('error', (err) => {
@@ -72,7 +108,7 @@ wss.on('connection', (clientWs, req) => {
   });
 });
 
-function createDeepgramSession(clientWs, userEmail) {
+function createDeepgramSession(clientWs, sessionId, userEmail) {
   const deepgram = createClient(process.env.DEEPGRAM_API_KEY);
 
   const live = deepgram.listen.live({
@@ -96,15 +132,21 @@ function createDeepgramSession(clientWs, userEmail) {
     if (!alt || !alt.transcript) return;
 
     const original = alt.transcript.trim();
-    const isFinal = !data.is_final ? false : true;
+    const isFinal = !!data.is_final;
     const confidence = alt.confidence ?? 1;
 
     if (!original) return;
 
     try {
       const translated = await translateToKorean(original);
+
+      // Accumulate only final transcripts for summary
+      if (isFinal && sessions.has(sessionId)) {
+        sessions.get(sessionId).transcripts.push({ original, translated });
+      }
+
       if (clientWs.readyState === clientWs.OPEN) {
-        clientWs.send(JSON.stringify({ original, translated, isFinal, confidence }));
+        clientWs.send(JSON.stringify({ type: 'transcript', original, translated, isFinal, confidence }));
       }
     } catch (err) {
       console.error('[translate error]', err.message);
@@ -124,7 +166,7 @@ function createDeepgramSession(clientWs, userEmail) {
 
 server.listen(PORT, () => {
   console.log(`\nE-Learning Interpreter Server running on port ${PORT}`);
-  console.log(`  Translator: ${process.env.TRANSLATOR || 'deepl'}`);
+  console.log(`  Translator: ${process.env.TRANSLATOR || 'gemini'}`);
   console.log(`  Deepgram key: ${process.env.DEEPGRAM_API_KEY ? '✓ set' : '✗ missing'}`);
   console.log(`  Access control: ${process.env.ALLOWED_EMAILS ? 'email whitelist' : 'open'}\n`);
 });
